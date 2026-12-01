@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" id="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#1c2823">
+<link rel="manifest" href="./manifest.webmanifest">
+<link rel="apple-touch-icon" href="./icon-192.png">
 <meta name="description" content="Plan tasks, track work time, and report on completed tasks.">
 <title>Task Buddy</title>
 <link rel="stylesheet" href="./style.css">
@@ -14,13 +16,13 @@
 <body>
 <header class="top">
   <div class="brand"><div class="logo" aria-hidden="true"><span></span><span></span><span></span><span></span></div><h1>Task Buddy</h1></div>
-  <div class="top-actions"><span id="sync" role="status">Connecting…</span><button id="account" data-action="account" class="top-button">Sign in</button></div>
+  <div class="top-actions"><span id="sync" role="status">Connecting…</span><button data-action="settings" class="top-button">Settings</button><button id="account" data-action="account" class="top-button">Sign in</button></div>
 </header>
 <div class="workspace">
 <aside class="sidebar">
   <div class="side-heading"><h2>Groups</h2><button class="icon-btn" title="New group" aria-label="New group" data-action="group-add">+</button></div>
   <nav id="groups" aria-label="Task groups"></nav>
-  <div class="side-bottom">
+  <div class="side-bottom"><button class="side-link" data-action="templates">Create Template</button>
     <button class="side-link" data-action="history"><span aria-hidden="true">◴</span> Completion history</button>
     <button class="side-link" data-action="pdf"><span aria-hidden="true">▤</span> Open PDF</button>
   </div>
@@ -36,7 +38,7 @@
       <label class="view-label" for="view">View <select id="view"><option value="list">Grouped list</option><option value="cards">Card grid</option><option value="calendar">Calendar</option><option value="chess" disabled>Chess groupings</option></select></label>
       <div class="reports">
         <button data-action="period-report">Create Time Period Report</button>
-        <button data-action="task-report">Create Task Report</button>
+        <button data-action="task-report">Create Task Report</button><button data-action="reorganize">Reorganize groups and tasks</button>
       </div>
     </div>
     <div class="preferences">
@@ -52,7 +54,9 @@
 </main>
 </div>
 <dialog id="modal"><div id="modal-content"></div></dialog>
-<section id="timer" class="timer" hidden aria-label="Work timer" role="dialog" aria-modal="true"></section>
+<section id="timer" class="timer" hidden aria-label="Work timer" role="region"></section>
+<dialog id="timer-prompt" aria-label="Work timer"></dialog>
+<section id="due-alerts" class="due-alerts" aria-label="Due task alerts" aria-live="polite"></section>
 <div id="toast" role="status" hidden></div>
 </body>
 </html>

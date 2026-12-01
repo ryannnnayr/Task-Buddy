@@ -1,7 +1,8 @@
 import {
   intervals, dateKey, asDate, addDays, rangeFor, fresh, normalize, id,
-  childrenOf, timerSeconds, subtree, completeItem, firstWorkDay
+  childrenOf, timerSeconds, subtree, completeItem, firstWorkDay, dueTimestamp, frozenTimerMs
 } from './model.js';
+import {enablePush, disablePush} from './push.js';
 
 const projectUrl = 'https://wnxnnqbtirgfikywppud.supabase.co';
 const publishableKey = 'sb_publishable_rduzWcK3oO4vWvDRQ4J2uA_gMsg6iQL';
@@ -14,16 +15,28 @@ const narrowDevice = () => mobileMedia.matches || (matchMedia('(pointer: coarse)
 const findGroup = groupId => state.groups.find(group => group.id === groupId);
 const findItem = itemId => state.items.find(item => item.id === itemId);
 const html = value => String(value ?? '').replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[ch]);
-const fonts = {system: 'system-ui, sans-serif', courier: 'Courier New, monospace', georgia: 'Georgia, serif'};
+const fontLabels = {system:'System Default', arial:'Arial', verdana:'Verdana', trebuchet:'Trebuchet MS',
+  georgia:'Georgia', comic:'Comic Sans', times:'Times New Roman', palatino:'Palatino', courier:'Courier', consolas:'Consolas'};
+const fonts = {
+  system:'system-ui, sans-serif', arial:'Arial, Helvetica, sans-serif', verdana:'Verdana, Geneva, sans-serif',
+  trebuchet:'Trebuchet MS, Arial, sans-serif', georgia:'Georgia, Times New Roman, serif',
+  comic:'Comic Sans MS, Comic Sans, cursive', times:'Times New Roman, Times, serif',
+  palatino:'Palatino Linotype, Palatino, serif', courier:'Courier New, Courier, monospace',
+  consolas:'Consolas, Courier New, monospace'
+};
+const timerModes = {splash:'Screen Splash', prompt:'Prompt', popup:'Popup', bottom:'Bottom Panel'};
 const lower = str => String(str ?? '').trim().toLocaleLowerCase();
 const cleanColor = value => /^#[0-9a-f]{6}$/i.test(value) ? value : '#748f67';
 const displayDate = (key, options = {month:'short', day:'numeric'}) => asDate(key).toLocaleDateString(undefined, options);
 const clock = seconds => [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60].map(n => String(n).padStart(2, '0')).join(':');
-const minLabel = minutes => minutes < 60 ? minutes + ' min' : Math.floor(minutes / 60) + 'h ' + minutes % 60 + 'm';
-const visibleItem = item => !item.hidden;
+const formatNumber = value => Number(value.toFixed(2)).toLocaleString();
+const minLabel = minutes => minutes < 60 ? formatNumber(minutes) + ' min' :
+  Math.floor(minutes / 60) + 'h ' + formatNumber(minutes % 60) + 'm';
+const visibleItem = item => !item.hidden && !(state.prefs.openOnly && item.completedAt) &&
+  !(state.prefs.todayOnly && item.scheduled > dateKey());
 function visibleChildren(parentId, groupId) {
   return childrenOf(state, parentId, groupId).flatMap(item =>
-    item.hidden ? visibleChildren(item.id, groupId) : [item]);
+    visibleItem(item) ? [item] : visibleChildren(item.id, groupId));
 }
 const status = value => { $('#sync').textContent = value; };
 
@@ -39,6 +52,10 @@ let authGeneration = 0;
 let toastId;
 let skipCleanupDate = '';
 let pdfTask;
+let timerWindow = null;
+let dismissedAlerts = new Set();
+let dueScanAt = 0;
+const itemLink = new URLSearchParams(location.search).get('task');
 
 function demoState() {
   const value = fresh();
@@ -92,6 +109,12 @@ async function loadAccount(user) {
   ready = false;
   demo = !user;
   state = user ? fresh() : demoState();
+  closeTimerWindow();
+  dismissedAlerts = new Set();
+  try {
+    dismissedAlerts = new Set(JSON.parse(localStorage.getItem('tb-due-' + (user?.id || 'demo')) || '[]'));
+  } catch {}
+  dueScanAt = 0;
   active = 'all';
   skipCleanupDate = '';
   $('#account').textContent = user ? 'Sign out' : 'Sign in';
@@ -112,7 +135,13 @@ async function loadAccount(user) {
     }
     ready = true;
     status('Synced');
+    const linked = findItem(itemLink);
+    if (linked) {
+      active = linked.groupId;
+      week = rangeFor(linked.scheduled,'weekly').start;
+    }
     render();
+    if (linked) document.getElementById('task-' + linked.id)?.scrollIntoView({block:'center'});
     checkCleanup();
   } catch (error) {
     if (generation !== authGeneration) return;
@@ -127,7 +156,12 @@ async function commit(change) {
     return false;
   }
   const draft = structuredClone(state);
-  change(draft);
+  try {
+    change(draft);
+  } catch (error) {
+    notify(errorText(error));
+    return false;
+  }
   if (demo) {
     state = draft;
     render();
@@ -167,9 +201,12 @@ async function commit(change) {
 
 function appearance(item) {
   const size = Math.min(30, Math.max(12, Number(item.size) || 16));
-  return 'style="font-family:' + (fonts[item.font] || fonts.system) + ';font-size:' + size + 'px"';
+  return 'style="font-family:' + (Object.hasOwn(fonts, lower(item.font)) ? fonts[lower(item.font)] : fonts.system) + ';font-size:' + size +
+    'px' + (item.textColor ? ';color:' + cleanColor(item.textColor) : '') + '"';
 }
-const accent = entry => 'style="--accent:' + cleanColor(entry?.color) + '"';
+const accent = entry => 'style="--accent:' + cleanColor(entry?.color) +
+  (entry?.background ? ';--item-background:' + cleanColor(entry.background) : '') +
+  (entry?.treeColor ? ';--tree-color:' + cleanColor(entry.treeColor) : '') + '"';
 const button = (action, label, itemId = '', css = '') =>
   '<button type="button" class="' + css + '" data-action="' + action + '" data-id="' + html(itemId) + '">' + html(label) + '</button>';
 
@@ -201,13 +238,16 @@ function render() {
   else if (groups.length) $('#board').innerHTML = groups.map(renderGroup).join('');
   else $('#board').innerHTML = '<div class="empty">' + (ready ? 'Create a group to start organizing your tasks.' : 'Your tasks will appear here when the workspace loads.') + '</div>';
   renderTimer();
+  renderDueAlerts();
 }
 
 function renderGroup(group) {
   const items = visibleChildren(null, group.id);
-  return '<section class="group"><div class="group-head" ' + accent(group) + '><h3 ' + appearance(group) + '>' + html(group.name) + '</h3>' +
+  return '<section class="group"' + (group.treeColor ? ' style="--tree-color:' + cleanColor(group.treeColor) + '"' : '') +
+    '><div class="group-head" ' + accent(group) + '><h3 ' + appearance(group) + '>' + html(group.name) + '</h3>' +
     '<div class="toolbar">' + button('group-options','Group options',group.id) + '</div></div><div class="group-content"><div class="group-actions">' +
-    button('task-add','+ New task',group.id,'primary') + '</div>' +
+    button('task-add','+ New task',group.id,'primary') +
+    (state.templates.length ? button('template-use','Use template',group.id) : '') + '</div>' +
     (items.length ? '<div class="' + (state.prefs.view === 'cards' ? 'cards' : 'list') + '">' + items.map(renderItem).join('') + '</div>' : '<p class="group-empty">No tasks in this group.</p>') +
     '</div></section>';
 }
@@ -216,11 +256,15 @@ function renderItem(item) {
   const done = Boolean(item.completedAt);
   const taskTitle = '<div class="task-title"><strong ' + appearance(item) + '>' + html(item.name) + '</strong>';
   const children = visibleChildren(item.id, item.groupId);
+  const due = item.dueTime ? '<span>Due ' + html(item.dueTime) + '</span>' : '';
+  const notes = item.notes ? '<p class="task-notes">' + html(item.notes) + '</p>' : '';
+  const rate = item.rate ?? findGroup(item.groupId)?.rate;
+  const billing = rate == null ? '' : '<span>' + html(Number(rate).toLocaleString(undefined, {maximumFractionDigits:2})) + ' / hr</span>';
   const info = '<div class="meta"><span>' + html(item.project || 'No project number') + '</span><span>' + minLabel(item.estimate) + '</span><span class="' +
-    (item.scheduled < dateKey() ? 'late' : '') + '">' + html(displayDate(item.scheduled)) + '</span>' + (item.repeat !== 'none' && item.repeat !== 'inherit' ? '<span>' + intervals[item.repeat] + '</span>' : '') + '</div>';
+    (item.scheduled < dateKey() ? 'late' : '') + '">' + html(displayDate(item.scheduled)) + '</span>' + (item.repeat !== 'none' && item.repeat !== 'inherit' ? '<span>' + intervals[item.repeat] + '</span>' : '') + due + billing + '</div>' + notes;
   const actions = done ? button('reopen','Reopen',item.id) :
-    button('timer-start','Start Work Timer',item.id) + button('complete','Mark as completed',item.id) + button('task-options','Options',item.id);
-  return '<article class="task ' + (done ? 'done' : '') + '" ' + accent(item) + '><div class="task-line">' + taskTitle + (done ? '' : info) +
+    button('timer-start',item.pausedMs != null ? 'Resume Timer' : 'Start Work Timer',item.id) + button('complete','Mark as completed',item.id) + button('task-options','Options',item.id);
+  return '<article id="task-' + html(item.id) + '" class="task ' + (done ? 'done' : '') + '" ' + accent(item) + '><div class="task-line">' + taskTitle + (done ? '' : info) +
     '</div><div class="toolbar">' + actions + '</div></div>' +
     (done ? '' : button('component-add','+ Add Task Component',item.id,'component-add')) +
     (children.length ? '<div class="children">' + children.map(renderItem).join('') + '</div>' : '') + '</article>';
@@ -312,11 +356,29 @@ function showForm(title, fields, label, submit) {
   return form;
 }
 
-function styleFields(entry) {
-  return '<div class="field-row"><label class="row-field">Color<input type="color" name="color" value="' + cleanColor(entry.color) +
-    '"></label><label class="row-field">Font<select name="font">' + options({system:'System',courier:'Courier',georgia:'Georgia'},entry.font) +
-    '</select></label></div>' + textInput('Font size (px)','size',entry.size,'type="number" min="12" max="30" step="1" required');
+function styleFields(entry, group = false) {
+  const fallback = group ? '#e7eee1' : '#ffffff';
+  const picker = (label, key, value) =>
+    '<label class="row-field">' + label + '<input type="color" name="' + key + '" value="' +
+    cleanColor(value) + '"></label>';
+  return '<div class="field-row">' + picker('Accent color','color',entry.color) +
+    picker('Background color','background',entry.background || fallback) + '</div><div class="field-row">' +
+    picker('Tree color','treeColor',entry.treeColor || '#cbd8c6') +
+    picker('Font color','textColor',entry.textColor || '#1c2823') + '</div>' +
+    '<div class="field-row"><label class="row-field">Font<select name="font">' + options(fontLabels,entry.font || 'system') +
+    '</select></label>' + textInput('Font size (px)','size',entry.size,'type="number" min="12" max="30" step="1" required') + '</div>';
 }
+
+function readStyle(data, fallback = {}) {
+  if (!data.has('font')) return fallback;
+  return {
+    color:data.get('color'), background:data.get('background'), treeColor:data.get('treeColor'),
+    textColor:data.get('textColor'), font:data.get('font'), size:Number(data.get('size'))
+  };
+}
+
+const rateField = (label, entry) => textInput(label, 'rate', entry.rate ?? '', 'type="number" min="0" step=".01"');
+const readRate = data => data.get('rate') === '' ? null : Number(data.get('rate'));
 
 function requiredName(data) {
   const name = String(data.get('name')).trim();
@@ -326,8 +388,8 @@ function requiredName(data) {
 
 function groupForm(group) {
   const current = group || {name:'',color:'#748f67',font:'system',size:17};
-  showForm(group ? 'Edit group' : 'New group',textInput('Group name','name',current.name,'required maxlength="150"') + styleFields(current),'Save',data => {
-    const fields = {name:requiredName(data),color:data.get('color'),font:data.get('font'),size:Number(data.get('size'))};
+  showForm(group ? 'Edit group' : 'New group',textInput('Group name','name',current.name,'required maxlength="150"') + styleFields(current,true) + rateField('Group billing rate',current),'Save',data => {
+    const fields = {name:requiredName(data),rate:readRate(data),...readStyle(data)};
     return commit(draft => {
       if (group) Object.assign(draft.groups.find(g => g.id === group.id),fields);
       else draft.groups.push({id:id(),...fields});
@@ -335,47 +397,86 @@ function groupForm(group) {
   });
 }
 
-function effectiveRepeat(item) {
-  if (!item) return 'none';
-  if (item.repeat !== 'inherit') return item.repeat;
-  return effectiveRepeat(findItem(item.parentId));
+function initialItem(group, parent, scheduled) {
+  return {name:'', project:parent?.project || '', estimate:0, estimateUnit:'minutes',
+    scheduled:scheduled || parent?.scheduled || dateKey(), dueTime:'', notes:'', rate:null,
+    repeat:parent ? 'inherit' : 'none', weekdays:false,
+    color:parent?.color || group?.color || '#748f67', font:'system',size:16};
+}
+
+function itemFields(entry, parent, includeStyle) {
+  const unit = entry.estimateUnit || 'minutes';
+  const choices = parent ? {inherit:'Inherit from parent',...intervals} : intervals;
+  return textInput('Task name','name',entry.name,'required maxlength="200"') +
+    textInput('Project number','project',entry.project,'maxlength="120"') +
+    '<div class="field-row">' +
+    textInput('Time estimate','estimate',unit === 'hours' ? Number((entry.estimate / 60).toFixed(6)) : entry.estimate,
+      'type="number" min="0" step="any" required') +
+    '<label>Estimate unit<select name="estimateUnit">' + options({minutes:'Minutes',hours:'Decimal hours'},unit) + '</select></label></div>' +
+    '<div class="field-row">' + textInput('Assigned date','scheduled',entry.scheduled,'type="date" required') +
+    textInput('Complete by','dueTime',entry.dueTime || '','type="time"') + '</div>' +
+    '<label>Is the task recurring?<select name="repeat">' + options(choices,entry.repeat) + '</select></label>' +
+    '<label class="check" data-weekdays><input type="checkbox" name="weekdays"' + (entry.weekdays ? ' checked' : '') +
+    '> Only occurs on non-holiday weekdays</label>' +
+    '<label>Project Notes<textarea name="notes" rows="3" maxlength="4000">' + html(entry.notes || '') + '</textarea></label>' +
+    rateField('Task billing rate',entry) + (includeStyle ? styleFields(entry) : '');
+}
+
+function wireItemFields(form) {
+  const updateRepeat = () => {
+    const eligible = !['none','inherit'].includes(form.elements.repeat.value);
+    form.querySelector('[data-weekdays]').hidden = !eligible;
+    form.elements.weekdays.disabled = !eligible;
+  };
+  form.elements.repeat.addEventListener('change',updateRepeat);
+  updateRepeat();
+  let prior = form.elements.estimateUnit.value;
+  form.elements.estimateUnit.addEventListener('change', () => {
+    const amount = form.elements.estimate.value;
+    const unit = form.elements.estimateUnit.value;
+    if (amount !== '' && prior !== unit) {
+      form.elements.estimate.value = Number((Number(amount) * (unit === 'hours' ? 1/60 : 60)).toFixed(6));
+    }
+    prior = unit;
+  });
+}
+
+function readItem(data, current) {
+  const name = requiredName(data), repeat = data.get('repeat'), requested = data.get('scheduled');
+  const weekdays = !['none','inherit'].includes(repeat) && data.has('weekdays');
+  const scheduled = weekdays ? firstWorkDay(requested) : requested;
+  const estimateUnit = data.get('estimateUnit');
+  const estimate = Number((Number(data.get('estimate')) * (estimateUnit === 'hours' ? 60 : 1)).toFixed(4));
+  if (!Number.isFinite(estimate) || estimate < 0 || estimate > 1000000) throw new Error('Enter an estimate from 0 to 1,000,000 minutes.');
+  const dueTime = data.get('dueTime');
+  const originalAnchor = requested === current.scheduled ? current.anchorDate : null;
+  return {name,project:String(data.get('project')).trim(),estimate,estimateUnit,scheduled,repeat,weekdays,
+    notes:String(data.get('notes')).trim(), rate:readRate(data), dueTime,
+    dueAt:scheduled === current.scheduled && dueTime === current.dueTime && current.dueAt
+      ? current.dueAt : dueTimestamp(scheduled,dueTime),
+    anchorDate:originalAnchor || requested, anchorDay:originalAnchor ? current.anchorDay : asDate(requested).getDate(),
+    ...readStyle(data,{color:current.color,font:current.font,size:current.size})
+  };
 }
 
 function taskForm(groupId, parent, item, scheduled) {
-  const group = findGroup(groupId);
-  const current = item || {
-    name:'', project:parent?.project || '', estimate:0, scheduled:scheduled || parent?.scheduled || dateKey(),
-    repeat:parent ? 'inherit' : 'none', weekdays:false, color:group.color,font:'system',size:16
-  };
-  const repeatOptions = parent ? {inherit:'Inherit from parent (' + intervals[effectiveRepeat(parent)] + ')',...intervals} : intervals;
+  const current = item || initialItem(findGroup(groupId), parent, scheduled);
   const form = showForm(item ? 'Edit task' : parent ? 'Add Task Component' : 'New task',
-    textInput('Task name','name',current.name,'required maxlength="200"') + textInput('Project number','project',current.project,'maxlength="120"') +
-    '<div class="field-row">' + textInput('Time estimate (minutes)','estimate',current.estimate,'class="row-field" type="number" min="0" step="1" max="1000000" required') +
-    textInput('Scheduled date','scheduled',current.scheduled,'class="row-field" type="date" required') + '</div>' +
-    '<label>Is the task recurring?<select name="repeat">' + options(repeatOptions,current.repeat) + '</select></label>' +
-    '<label class="check" id="weekdays-option"><input type="checkbox" name="weekdays"' + (current.weekdays ? ' checked' : '') + '> Only occurs on non-holiday weekdays</label>' +
-    (item ? styleFields(current) : ''),'Save', data => {
-      const name = requiredName(data);
-      const repeat = data.get('repeat');
-      const requested = data.get('scheduled');
-      const weekdays = repeat !== 'none' && repeat !== 'inherit' && data.has('weekdays');
-      const scheduledDate = weekdays ? firstWorkDay(requested) : requested;
-      const fields = {name,project:String(data.get('project')).trim(),estimate:Number(data.get('estimate')),scheduled:scheduledDate,
-        repeat,weekdays,anchorDate:requested === current.scheduled && item ? item.anchorDate || requested : requested,
-        anchorDay:requested === current.scheduled && item ? item.anchorDay || asDate(requested).getDate() : asDate(requested).getDate(),
-        color:data.get('color') || current.color,font:data.get('font') || current.font,size:Number(data.get('size') || current.size)};
+    itemFields(current,parent,Boolean(item)), 'Save', data => {
+      const fields = readItem(data,current);
       return commit(draft => {
-        if (item) Object.assign(draft.items.find(i => i.id === item.id),fields);
-        else draft.items.push({id:id(),groupId,parentId:parent?.id || null,...fields});
+        if (item) {
+          const target = draft.items.find(i => i.id === item.id);
+          if (!target) throw new Error('This item was removed. Reopen the form with a current item.');
+          Object.assign(target,fields);
+        } else {
+          if (!draft.groups.some(group => group.id === groupId) ||
+              (parent && !draft.items.some(entry => entry.id === parent.id))) throw new Error('The parent no longer exists.');
+          draft.items.push({id:id(),groupId,parentId:parent?.id || null,...fields});
+        }
       });
     });
-  const update = () => {
-    const recurring = !['none','inherit'].includes(form.elements.repeat.value);
-    form.querySelector('#weekdays-option').hidden = !recurring;
-    form.elements.weekdays.disabled = !recurring;
-  };
-  form.elements.repeat.addEventListener('change',update);
-  update();
+  wireItemFields(form);
 }
 
 function move(entries, entry, direction, siblings = entries) {
@@ -394,7 +495,7 @@ function itemOptions(item, includeWork = false) {
   }
   const siblings = childrenOf(state,item.parentId,item.groupId);
   const position = siblings.indexOf(item);
-  const tools = includeWork ? button('timer-start','Start Work Timer',item.id) +
+  const tools = includeWork ? button('timer-start',item.pausedMs != null ? 'Resume Timer' : 'Start Work Timer',item.id) +
     button('complete','Mark as completed',item.id) + button('component-add','Add Task Component',item.id) : '';
   showDialog(item.name,'<div class="tool-list">' + tools + button('task-edit','Edit task',item.id) +
     (position > 0 ? button('task-up','Move up',item.id) : '') +
@@ -405,6 +506,7 @@ function itemOptions(item, includeWork = false) {
 function groupOptions(group) {
   const position = state.groups.indexOf(group);
   showDialog(group.name,'<div class="tool-list">' + button('group-edit','Edit group',group.id) +
+    (state.prefs.view === 'calendar' && state.templates.length ? button('template-use','Use template',group.id) : '') +
     (position > 0 ? button('group-up','Move up',group.id) : '') +
     (position < state.groups.length - 1 ? button('group-down','Move down',group.id) : '') +
     button('group-delete','Delete',group.id,'danger') + '</div>');
@@ -412,62 +514,380 @@ function groupOptions(group) {
 
 function confirmDelete(entry, group) {
   const text = group
-    ? 'All tasks and components in this group will be deleted from your board. Their past completions will remain in history.'
-    : 'This task and all its components will be deleted from your board. Past completions will remain in history.';
+    ? 'Deleting this group permanently removes its tasks, components, and their completion records. Use scrubbing to hide completed work and keep its history.'
+    : 'Deleting this task permanently removes it, its components, and their completion records. Use scrubbing to hide completed work and keep its history.';
   showForm('Delete ' + entry.name + '?','<p>' + text + '</p>','OK',() => commit(draft => {
     const removal = group ? new Set(draft.items.filter(i => i.groupId === entry.id).map(i => i.id)) : subtree(draft,entry.id);
     if (group) draft.groups = draft.groups.filter(g => g.id !== entry.id);
     draft.items = draft.items.filter(i => !removal.has(i.id));
+    draft.events = draft.events.filter(event => !removal.has(event.itemId) && !(group && event.groupId === entry.id));
     if (removal.has(draft.timer?.itemId)) draft.timer = null;
   }));
+}
+
+function showSettings() {
+  const check = (name, label) => '<label class="check"><input type="checkbox" name="' + name + '"' +
+    (state.prefs[name] ? ' checked' : '') + '> ' + label + '</label>';
+  showForm('Settings', check('openOnly','Show only open tasks') +
+    check('todayOnly','Show only work schedule for today') +
+    '<label>Timer type<select name="timerType">' + options(timerModes,state.prefs.timerType) + '</select></label>' +
+    '<p class="hint" data-popup-warning>Allow pop-ups for Task Buddy if you choose Popup. A blocked pop-up opens the bottom panel instead.</p>' +
+    check('push','Allow web push notifications for alerts') +
+    '<p class="hint">Push permission is requested on this device. In-app alerts appear while Task Buddy is open.</p>' +
+    button('scrub-now','Scrub all completed tasks'), 'Save', async data => {
+      const push = data.has('push');
+      let subscription;
+      if (push) {
+        if (!account) throw new Error('Sign in to enable web push on this device.');
+        subscription = await enablePush();
+      }
+      const saved = await commit(draft => {
+        Object.assign(draft.prefs,{openOnly:data.has('openOnly'), todayOnly:data.has('todayOnly'),
+          timerType:data.get('timerType'),push});
+        const subscriptions = draft.prefs.subscriptions || [];
+        draft.prefs.subscriptions = push ? [
+          ...subscriptions.filter(entry => entry.endpoint !== subscription.endpoint),subscription
+        ] : [];
+      });
+      if (saved && !push) await disablePush();
+      return saved;
+    });
+  const form = modal.querySelector('form');
+  const update = () => {form.querySelector('[data-popup-warning]').hidden = form.elements.timerType.value !== 'popup';};
+  form.elements.timerType.addEventListener('change',update);
+  update();
+}
+
+function templateList() {
+  showDialog('Task templates','<div class="tool-list">' + button('template-new','New template','','primary') +
+    (state.templates.length ? state.templates.map(template =>
+      '<div class="template-row"><strong>' + html(template.name) + '</strong><div class="toolbar">' +
+      button('template-edit','Edit',template.id) + button('template-copy','Copy',template.id) +
+      button('template-delete','Delete',template.id,'danger') + '</div></div>').join('') : '<p>No saved templates.</p>') +
+    '</div>');
+}
+
+function templateEditor(template, index = 0) {
+  const editing = template.nodes[index];
+  const readParent = () => template.nodes.find(node => node.id === editing.parentId);
+  const tree = () => {
+    function branch(parentId, depth) {
+      return template.nodes.filter(node => node.parentId === parentId).map(node =>
+        '<button type="button" class="template-node" data-node="' + html(node.id) +
+        '" style="--depth:' + Math.min(depth,8) + '" aria-pressed="' + (node === editing) + '">' +
+        html(node.name || (node.parentId ? 'Unnamed component' : 'Template task')) + '</button>' +
+        branch(node.id,depth+1)).join('');
+    }
+    return branch(null,0);
+  };
+  const form = showForm('Edit task template',
+    textInput('Template name','templateName',template.name,'required maxlength="150"') +
+    '<div class="template-tree">' + tree() + '</div><div class="toolbar">' +
+    '<button type="button" data-add-node>Add component</button>' +
+    (editing.parentId ? '<button type="button" class="danger" data-remove-node>Remove component</button>' : '') +
+    '</div>' + itemFields(editing,readParent(),true),'Save template',async data => {
+      saveFields(data);
+      const saved = await commit(draft => {
+        const current = draft.templates.findIndex(entry => entry.id === template.id);
+        if (current < 0) draft.templates.push(template);
+        else draft.templates[current] = template;
+      });
+      if (saved) templateList();
+      return saved;
+    });
+  function saveFields(data = new FormData(form)) {
+    const name = String(data.get('templateName')).trim();
+    if (!name) throw new Error('Enter a template name.');
+    template.name = name;
+    Object.assign(editing, readItem(data,editing));
+  }
+  wireItemFields(form);
+  form.addEventListener('click', event => {
+    const control = event.target.closest('[data-node], [data-add-node], [data-remove-node]');
+    if (!control) return;
+    try {
+      if (!control.hasAttribute('data-remove-node')) {
+        if (!form.reportValidity()) return;
+        saveFields();
+      } else template.name = form.elements.templateName.value.trim();
+      if (control.hasAttribute('data-add-node')) {
+        template.nodes.push({...initialItem(null,editing),id:id(),parentId:editing.id});
+        templateEditor(template,template.nodes.length-1);
+      } else if (control.hasAttribute('data-remove-node')) {
+        const remove = subtree({items:template.nodes},editing.id);
+        template.nodes = template.nodes.filter(node => !remove.has(node.id));
+        templateEditor(template,template.nodes.findIndex(node=>node.id===editing.parentId));
+      } else {
+        templateEditor(template,template.nodes.findIndex(node=>node.id===control.dataset.node));
+      }
+    } catch (error) {notify(errorText(error));}
+  });
+}
+
+function newTemplate() {
+  templateEditor({id:id(),name:'',nodes:[{...initialItem(),id:id(),parentId:null}]});
+}
+
+function useTemplate(groupId) {
+  const choices = Object.fromEntries(state.templates.map(template=>[template.id,template.name]));
+  showForm('Use a task template','<label>Template<select name="templateId">' + options(choices,'') +
+    '</select></label>' + textInput('Assigned date','date',dateKey(),'type="date" required'),'Create task', data => {
+      const template = state.templates.find(entry=>entry.id===data.get('templateId'));
+      if (!template) throw new Error('Choose a saved template.');
+      const anchor = template.nodes.find(node=>!node.parentId);
+      const ids = new Map(template.nodes.map(node=>[node.id,id()]));
+      const selected = data.get('date');
+      return commit(draft => {
+        if (!draft.groups.some(group=>group.id===groupId)) throw new Error('This group no longer exists.');
+        for (const node of template.nodes) {
+          const offset = Math.round((asDate(node.scheduled)-asDate(anchor.scheduled))/86400000);
+          const requested = addDays(selected,offset);
+          const scheduled = node.weekdays ? firstWorkDay(requested) : requested;
+          draft.items.push({...node,id:ids.get(node.id),groupId,parentId:ids.get(node.parentId) || null,
+            scheduled,anchorDate:requested,anchorDay:asDate(requested).getDate(),dueAt:dueTimestamp(scheduled,node.dueTime)});
+        }
+      });
+    });
+}
+
+function reorganize() {
+  const draftOrder = structuredClone({groups:state.groups,items:state.items});
+  function rows(entries, kind) {
+    return entries.map((entry,index) => '<li data-sort-id="' + html(entry.id) + '" data-sort-kind="' + kind + '">' +
+      '<div class="sort-row" draggable="true"><span aria-hidden="true">⠿</span><strong>' + html(entry.name) +
+      '</strong>' + (index ? '<button type="button" data-step="-1" aria-label="Move ' + html(entry.name) + ' up">Up</button>' : '') +
+      (index < entries.length-1 ? '<button type="button" data-step="1" aria-label="Move ' + html(entry.name) + ' down">Down</button>' : '') +
+      '</div>' + nested(entry,kind) + '</li>').join('');
+  }
+  function nested(entry, kind) {
+    const children = kind === 'group'
+      ? childrenOf(draftOrder,null,entry.id) : childrenOf(draftOrder,entry.id,entry.groupId);
+    return children.length ? '<ul>' + rows(children,'item') + '</ul>' : '';
+  }
+  const form = showForm('Reorganize groups and tasks',
+    '<p>Drag rows or use Up and Down to reorder within their current level.</p><ul class="sort-tree"></ul>','Save',
+    () => commit(draft => {
+      const rerank = (entries, order) => {
+        const ranks = new Map(order.map((entry,i)=>[entry.id,i]));
+        entries.sort((a,b)=>(ranks.get(a.id) ?? Infinity)-(ranks.get(b.id) ?? Infinity));
+      };
+      rerank(draft.groups,draftOrder.groups);
+      rerank(draft.items,draftOrder.items);
+    }));
+  const root = form.querySelector('.sort-tree');
+  const refresh = () => {root.innerHTML = rows(draftOrder.groups,'group');};
+  refresh();
+  let source;
+  function reorder(from, to, below) {
+    if (from === to || from.parentNode !== to.parentNode) return;
+    const entries = from.dataset.sortKind === 'group' ? draftOrder.groups : draftOrder.items;
+    const start = entries.findIndex(entry=>entry.id===from.dataset.sortId);
+    const [entry] = entries.splice(start,1);
+    const target = entries.findIndex(other=>other.id===to.dataset.sortId);
+    entries.splice(target + Number(below),0,entry);
+    refresh();
+  }
+  root.addEventListener('dragstart',event => {
+    if (!event.target.matches('.sort-row')) return;
+    source = event.target.parentNode;
+    event.dataTransfer.setData('text/plain',source.dataset.sortId);
+    event.dataTransfer.effectAllowed = 'move';
+  });
+  root.addEventListener('dragover',event => {
+    const row = event.target.closest('.sort-row');
+    if (row && source?.parentNode === row.parentNode.parentNode) event.preventDefault();
+  });
+  root.addEventListener('drop',event => {
+    const row = event.target.closest('.sort-row');
+    if (!source || !row) return;
+    event.preventDefault();
+    const bounds = row.getBoundingClientRect();
+    reorder(source,row.parentNode,event.clientY > bounds.top+bounds.height/2);
+    source = null;
+  });
+  root.addEventListener('dragend',()=>{source=null;});
+  root.addEventListener('click',event => {
+    const control = event.target.closest('[data-step]');
+    if (!control) return;
+    const item = control.closest('[data-sort-id]');
+    const down = control.dataset.step === '1';
+    const other = down ? item.nextElementSibling : item.previousElementSibling;
+    if (other) {
+      const itemId = item.dataset.sortId;
+      reorder(item,other,down);
+      const updated = Array.from(root.querySelectorAll('[data-sort-id]')).find(row=>row.dataset.sortId===itemId);
+      updated?.querySelector('.sort-row > button')?.focus();
+    }
+  });
+}
+
+function renderDueAlerts() {
+  const alert = $('#due-alerts');
+  const now = Date.now();
+  const overdue = ready ? state.items.filter(item=>!item.completedAt && item.dueAt && Date.parse(item.dueAt) <= now &&
+    !dismissedAlerts.has(item.id + '|' + item.dueAt)) : [];
+  const key = overdue.map(item=>item.id + '|' + item.dueAt + '|' + item.name).join('\n');
+  if (alert.dataset.key === key) return;
+  alert.dataset.key = key;
+  alert.innerHTML = overdue.slice(0,5).map(item=>'<div class="due-card"><div><strong>Task due</strong><p>' + html(item.name) +
+    ' is still open. Due ' + html(item.dueTime) + ' on ' + html(item.scheduled) + '.</p></div>' +
+    button('due-dismiss','Dismiss',item.id) + '</div>').join('');
+}
+
+function closeTimerWindow() {
+  if (timerWindow && !timerWindow.closed) timerWindow.close();
+  timerWindow = null;
+}
+let splashMinimized = false;
+let popupFallback = false;
+const timerPrompt = $('#timer-prompt');
+timerPrompt.addEventListener('cancel', event => {
+  event.preventDefault();
+  void timerAction('timer-exit');
+});
+
+function reserveTimerWindow() {
+  if (state.prefs.timerType !== 'popup') return;
+  try {
+    timerWindow = window.open(new URL('./timer.html',location.href), 'task-buddy-timer', 'popup,width=420,height=330');
+    // Populate this same-origin window once its document has loaded.
+    timerWindow?.addEventListener('load', () => {if (state.timer) renderTimer();}, {once:true});
+  } catch {
+    closeTimerWindow();
+  }
+  popupFallback = !timerWindow;
+  if (popupFallback) notify('The timer pop-up was blocked. Using the bottom panel.');
 }
 
 function renderTimer() {
   const panel = $('#timer');
   const timer = state.timer;
-  const root = $('.workspace');
-  root.inert = Boolean(timer);
-  $('.top').inert = Boolean(timer);
-  panel.hidden = !timer;
   if (!timer) {
+    if (timerPrompt.open) timerPrompt.close();
+    panel.hidden = true;
     panel.replaceChildren();
+    closeTimerWindow();
     return;
   }
-  panel.innerHTML = '<h2>' + html(findItem(timer.itemId)?.name || 'Work timer') + '</h2><p>' +
-    (timer.startedAt === null ? 'Paused' : 'Work timer running') + '</p><output id="elapsed">' + clock(timerSeconds(timer)) + '</output><div class="timer-controls">' +
-    button('timer-toggle',timer.startedAt === null ? 'Continue' : 'Pause') + button('timer-complete','Completed!','','primary') +
-    button('timer-cancel','Cancel') + '</div>';
-  panel.querySelector('button').focus({preventScroll:true});
+  const requested = state.prefs.timerType;
+  const usePopup = requested === 'popup' && timerWindow && !timerWindow.closed && !popupFallback;
+  const isPrompt = requested === 'prompt';
+  let mode = requested === 'popup' && !usePopup ? 'bottom' : requested;
+  if (mode === 'splash' && splashMinimized) mode = 'bottom';
+  let dest = isPrompt ? timerPrompt : panel;
+  if (usePopup) {
+    try {dest = timerWindow.document.querySelector('#popup-timer');} catch {}
+  }
+  if (isPrompt && !timerPrompt.open) {
+    if (modal.open) modal.close();
+    timerPrompt.showModal();
+  } else if (!isPrompt && timerPrompt.open) timerPrompt.close();
+  panel.hidden = isPrompt || usePopup;
+  if (dest === panel) panel.dataset.mode = mode;
+  if (!dest) return;
+  const controls = button('timer-toggle',timer.startedAt === null ? 'Continue' : 'Pause') +
+    button('timer-exit','Pause and exit') + button('timer-complete','Completed!','','primary') + button('timer-cancel','Cancel') +
+    (requested === 'splash' ? button('timer-display',splashMinimized ? 'Full screen' : 'Back to tasks') : '') +
+    (requested === 'popup' && !usePopup ? button('timer-reopen-popup','Open timer pop-up') : '');
+  dest.innerHTML = '<div class="timer-inner"><div><h2>' + html(findItem(timer.itemId)?.name || 'Work timer') +
+    '</h2><p>' + (timer.startedAt === null ? 'Paused' : 'Work timer running') + '</p></div><output data-elapsed>' +
+    clock(timerSeconds(timer)) + '</output><div class="timer-controls">' + controls + '</div></div>';
+  if (usePopup) dest.onclick = event => {
+    const control = event.target.closest('[data-action]');
+    if (control) void timerAction(control.dataset.action);
+  };
 }
 
-function cleanupCandidates() {
+async function timerAction(action) {
+  if (!state.timer) return;
+  if (action === 'timer-display') {
+    splashMinimized = !splashMinimized;
+    renderTimer();
+    return;
+  }
+  if (action === 'timer-reopen-popup') {
+    reserveTimerWindow();
+    renderTimer();
+    return;
+  }
+  const now = Date.now();
+  await commit(draft => {
+    const timer = draft.timer;
+    if (!timer) return;
+    const item = draft.items.find(entry=>entry.id===timer.itemId);
+    if (action === 'timer-toggle') {
+      if (timer.startedAt === null) timer.startedAt = now;
+      else {
+        timer.elapsedMs = frozenTimerMs(timer,now);
+        timer.startedAt = null;
+      }
+      return;
+    }
+    if (item && action === 'timer-exit') item.pausedMs = frozenTimerMs(timer,now);
+    if (item && action === 'timer-complete') completeItem(draft,item.id,timerSeconds(timer,now));
+    if (item && action === 'timer-cancel') delete item.pausedMs;
+    draft.timer = null;
+  });
+  checkCleanup();
+}
+
+async function startTimer(item) {
+  if (state.timer) {
+    notify('Finish, cancel, or pause and exit the current timer first.');
+    return;
+  }
+  if (!item || item.completedAt) return;
+  splashMinimized = false;
+  popupFallback = false;
+  reserveTimerWindow();
+  const saved = await commit(draft => {
+    draft.timer = {itemId:item.id,elapsedMs:item.pausedMs ?? 0,startedAt:item.pausedMs == null ? Date.now() : null};
+  });
+  if (saved && modal.open) modal.close();
+  if (!saved) closeTimerWindow();
+}
+
+function cleanupCandidates(manual = false) {
   const boundary = rangeFor(dateKey(),state.prefs.interval).start;
-  return state.prefs.cleanup ? state.items.filter(i => i.completedDate && i.completedDate < boundary && !i.hidden && !i.keep) : [];
+  return state.items.filter(item=>item.completedDate && !item.hidden &&
+    (manual || (state.prefs.cleanup && !item.keep && item.completedDate < boundary)));
 }
 
 function checkCleanup() {
-  if (!ready || modal.open || state.timer || saving || skipCleanupDate === dateKey()) return;
+  if (!ready || modal.open || timerPrompt.open || saving || skipCleanupDate === dateKey()) return;
   const items = cleanupCandidates();
-  if (!items.length) return;
-  const fields = '<p>These completed items are ready to hide from the task views. Select any you want to keep visible.</p><div class="keep-list">' +
-    items.map(item => '<label class="check"><input type="checkbox" name="keep" value="' + html(item.id) + '">' +
+  if (items.length) cleanupDialog(items,false);
+}
+
+function cleanupDialog(items, manual) {
+  if (!items.length) {notify('There are no completed tasks to scrub.');return;}
+  const fields = '<p>Select the completed items you want to keep on the board. The other items will be hidden. Completion history stays available.</p>' +
+    '<label class="check"><input type="checkbox" data-keep-all> Select all to keep</label><div class="keep-list">' +
+    items.map(item=>'<label class="check"><input type="checkbox" name="keep" value="' + html(item.id) + '">' +
       html(item.name + ' · ' + (findGroup(item.groupId)?.name || '') + ' · ' + item.completedDate) + '</label>').join('') +
-    '</div><p>All completions will still be available in history and reports.</p>';
-  const form = showForm('Review completed tasks',fields,'Apply cleanup',async data => {
+    '</div>';
+  const form = showForm(manual ? 'Scrub completed tasks' : 'Review completed tasks',fields,'Apply cleanup',async data => {
     const keep = new Set(data.getAll('keep'));
-    const ids = new Set(items.map(item => item.id));
+    const ids = new Set(items.map(item=>item.id));
     const saved = await commit(draft => {
       for (const item of draft.items) {
-        if (!ids.has(item.id)) continue;
-        if (keep.has(item.id)) item.keep = true;
-        else item.hidden = true;
+        if (!ids.has(item.id) || !item.completedAt) continue;
+        item.keep = keep.has(item.id);
+        item.hidden = !item.keep;
       }
     });
     if (saved) skipCleanupDate = dateKey();
     return saved;
   });
-  form.dataset.cleanup = 'true';
   modal.dataset.cleanup = 'true';
+  const all = form.querySelector('[data-keep-all]');
+  const checkboxes = [...form.querySelectorAll('[name=keep]')];
+  all.addEventListener('change',()=>checkboxes.forEach(box=>{box.checked=all.checked;}));
+  form.querySelector('.keep-list').addEventListener('change',()=>{
+    const marked = checkboxes.filter(box=>box.checked).length;
+    all.checked = marked === checkboxes.length;
+    all.indeterminate = marked > 0 && marked < checkboxes.length;
+  });
 }
 
 function reportForm(byName) {
@@ -478,21 +898,52 @@ function reportForm(byName) {
       '<div class="field-row">' + textInput('From','from',rangeFor(today,'monthly').start,'type="date" required') +
       textInput('Through','through',today,'type="date" required') + '</div>'
     : '<label>Select time period<select name="unit">' + options({daily:'Day',weekly:'Week',monthly:'Month'},'weekly') + '</select></label>' +
-      textInput('Choose a date in the period','date',today,'type="date" required') + '<p id="report-range"></p>';
+      '<input type="hidden" name="date" value="' + today + '"><div class="report-calendar"></div><p id="report-range" aria-live="polite"></p>';
   const form = showForm(byName ? 'Create Task Report' : 'Create Time Period Report',fields,'Download Excel',async data => {
     const range = byName ? {start:data.get('from'),end:data.get('through')} : rangeFor(data.get('date'),data.get('unit'));
     if (range.start > range.end) throw new Error('The end date must be on or after the start date.');
-    await generateReport(range,byName ? lower(data.get('query')) : '',byName);
+    const query = byName ? lower(data.get('query')) : '';
+    if (byName && !query) throw new Error('Enter a task or component name.');
+    await generateReport(range,query,byName);
     return true;
   });
   if (!byName) {
-    const update = () => {
-      if (!form.elements.date.value) return;
+    const calendar = form.querySelector('.report-calendar');
+    let month = rangeFor(today,'monthly').start;
+    function updateRange() {
       const {start,end} = rangeFor(form.elements.date.value,form.elements.unit.value);
       form.querySelector('#report-range').textContent = start + ' through ' + end;
-    };
-    form.addEventListener('change',update);
-    update();
+    }
+    function drawMonth() {
+      const offset = (asDate(month).getDay() + 6) % 7;
+      const days = asDate(rangeFor(month,'monthly').end).getDate();
+      const nav = '<div class="report-calendar-nav"><button type="button" data-month="-1" aria-label="Previous month">‹</button>' +
+        '<strong>' + html(displayDate(month,{month:'long',year:'numeric'})) + '</strong>' +
+        '<button type="button" data-month="1" aria-label="Next month">›</button></div>';
+      calendar.innerHTML = nav + '<div class="date-grid">' +
+        ['Mon','Tue','Wed','Thu','Fri','Sat','Sun'].map(day=>'<span>' + day + '</span>').join('') +
+        '<span></span>'.repeat(offset) + Array.from({length:days},(_,index)=>{
+          const day = addDays(month,index);
+          return '<button type="button" data-day="' + day + '" aria-label="' + day + '" aria-pressed="' +
+            (day === form.elements.date.value) + '">' + (index+1) + '</button>';
+        }).join('') + '</div>';
+      updateRange();
+    }
+    calendar.addEventListener('click',event=>{
+      const control = event.target.closest('[data-month], [data-day]');
+      if (!control) return;
+      if (control.dataset.day) form.elements.date.value = control.dataset.day;
+      else {
+        const date = asDate(month);
+        date.setMonth(date.getMonth() + Number(control.dataset.month));
+        month = dateKey(date);
+      }
+      const target = control.dataset.day ? '[data-day="' + control.dataset.day + '"]' : '[data-month="' + control.dataset.month + '"]';
+      drawMonth();
+      calendar.querySelector(target)?.focus();
+    });
+    form.elements.unit.addEventListener('change',updateRange);
+    drawMonth();
   }
 }
 
@@ -502,27 +953,30 @@ async function generateReport({start,end},query,byName) {
     .sort((a,b) => a.completedAt.localeCompare(b.completedAt));
   const workbook = new window.ExcelJS.Workbook();
   const sheet = workbook.addWorksheet('Completed tasks',{views:[{state:'frozen',ySplit:4}]});
-  sheet.columns = [24,36,21,20,17,18,26].map(width => ({width}));
-  sheet.mergeCells('A1:G1');
+  sheet.columns = [23,34,19,19,18,34,16,18,18,22,22].map(width => ({width}));
+  sheet.mergeCells('A1:K1');
   sheet.getCell('A1').value = byName ? 'Task Buddy | Task Report' : 'Task Buddy | Time Period Report';
   sheet.getCell('A1').font = {bold:true,size:16,color:{argb:'FF25362D'}};
-  sheet.mergeCells('A2:G2');
+  sheet.mergeCells('A2:K2');
   sheet.getCell('A2').value = start + ' through ' + end + (query ? ' | Task search: ' + query : '');
   const header = sheet.getRow(4);
-  header.values = ['Group name','Task / component name','Expected duration (min)','Project number','Date completed','Time complete','Actual − expected (min)'];
+  header.values = ['Group name','Task / component name','Expected (min)','Expected (hours)','Project number','Notes','Date completed',
+    'Time complete (min)','Time complete (hours)','Actual − expected (min)','Actual − expected (hours)'];
   header.font = {bold:true,color:{argb:'FFFFFFFF'}};
   header.fill = {type:'pattern',pattern:'solid',fgColor:{argb:'FF314C3C'}};
   header.alignment = {wrapText:true,vertical:'middle'};
   header.height = 29;
   for (const event of events) {
-    const row = sheet.addRow([event.group,event.name,event.estimate,event.project,new Date(event.date + 'T00:00:00Z'),
-      event.actual === null ? null : event.actual/86400,event.actual === null ? null : (event.actual/60) - event.estimate]);
-    row.getCell(5).numFmt = 'yyyy-mm-dd';
-    row.getCell(6).numFmt = '[h]:mm:ss';
-    row.getCell(7).numFmt = '0.00;[Red]-0.00;0.00';
+    const actual = typeof event.actual === 'number' ? event.actual / 60 : null;
+    const delta = actual === null ? null : actual - event.estimate;
+    const row = sheet.addRow([event.group,event.name,event.estimate,event.estimate/60,event.project,event.notes || '',
+      new Date(event.date + 'T00:00:00Z'),actual,actual === null ? null : actual/60,delta,delta === null ? null : delta/60]);
+    row.getCell(7).numFmt = 'yyyy-mm-dd';
+    for (const index of [3,4,8,9,10,11]) row.getCell(index).numFmt = '0.00;[Red]-0.00;0.00';
+    row.getCell(6).alignment = {vertical:'top',wrapText:true};
   }
   if (!events.length) sheet.getCell('A5').value = 'No completed items matched this report.';
-  sheet.autoFilter = {from:'A4',to:'G' + Math.max(4,4 + events.length)};
+  sheet.autoFilter = {from:'A4',to:'K' + Math.max(4,4 + events.length)};
   const bytes = await workbook.xlsx.writeBuffer();
   const url = URL.createObjectURL(new Blob([bytes],{type:'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'}));
   const link = Object.assign(document.createElement('a'),{href:url,download:'Task-Buddy-' + (byName ? 'task' : 'period') + '-' + start + '-' + end + '.xlsx'});
@@ -656,6 +1110,36 @@ document.addEventListener('click',async event => {
         else if (account) await loadAccount(null);
       }
       break;
+    case 'settings': showSettings(); break;
+    case 'scrub-now': cleanupDialog(cleanupCandidates(true),true); break;
+    case 'reorganize': reorganize(); break;
+    case 'templates': templateList(); break;
+    case 'template-new': newTemplate(); break;
+    case 'template-edit': {
+      const template = state.templates.find(entry=>entry.id===selected);
+      if (template) templateEditor(structuredClone(template));
+      break;
+    }
+    case 'template-copy': {
+      const template = state.templates.find(entry=>entry.id===selected);
+      if (template) templateEditor({...structuredClone(template),id:id(),name:template.name + ' copy'});
+      break;
+    }
+    case 'template-delete':
+      showForm('Delete template?','<p>Existing tasks created from this template will stay on the board.</p>','Delete',async () => {
+        const saved = await commit(draft=>{draft.templates=draft.templates.filter(entry=>entry.id!==selected);});
+        if (saved) templateList();
+        return saved;
+      });
+      break;
+    case 'template-use': useTemplate(selected); break;
+    case 'due-dismiss':
+      if (item?.dueAt) {
+        dismissedAlerts.add(item.id + '|' + item.dueAt);
+        try {localStorage.setItem('tb-due-' + (account?.id || 'demo'), JSON.stringify([...dismissedAlerts].slice(-1000)));} catch {}
+        renderDueAlerts();
+      }
+      break;
     case 'signup': signUp(); break;
     case 'close': modal.close(); break;
     case 'filter': active = selected; render(); break;
@@ -685,6 +1169,10 @@ document.addEventListener('click',async event => {
         action === 'task-up' ? -1 : 1,childrenOf(draft,item.parentId,item.groupId)));
       break;
     case 'complete':
+      if (state.timer?.itemId === selected) {
+        notify('Use Completed! on the running timer to save its time.');
+        break;
+      }
       await mutateAndClose(draft => completeItem(draft,selected,null));
       break;
     case 'restore':
@@ -693,28 +1181,14 @@ document.addEventListener('click',async event => {
     case 'reopen':
       await mutateAndClose(draft => reopen(draft,selected));
       break;
-    case 'timer-start':
-      await mutateAndClose(draft => {draft.timer = {itemId:selected,elapsedMs:0,startedAt:Date.now()};});
-      $('#timer button')?.focus();
-      break;
+    case 'timer-start': await startTimer(item); break;
     case 'timer-toggle':
-      await commit(draft => {
-        const now = Date.now();
-        if (draft.timer.startedAt === null) draft.timer.startedAt = now;
-        else {
-          draft.timer.elapsedMs += Math.max(0,now - draft.timer.startedAt);
-          draft.timer.startedAt = null;
-        }
-      });
-      break;
-    case 'timer-cancel':
-      await commit(draft => {draft.timer = null;});
-      break;
+    case 'timer-exit':
     case 'timer-complete':
-      await commit(draft => {
-        completeItem(draft,draft.timer.itemId,timerSeconds(draft.timer));
-        draft.timer = null;
-      });
+    case 'timer-cancel':
+    case 'timer-display':
+    case 'timer-reopen-popup':
+      await timerAction(action);
       break;
     case 'week-prev': week = addDays(week,-7); render(); break;
     case 'week-next': week = addDays(week,7); render(); break;
@@ -746,7 +1220,22 @@ mobileMedia.addEventListener('change',() => render());
 let currentDay = dateKey();
 setInterval(() => {
   const timer = state.timer;
-  if (timer && $('#elapsed')) $('#elapsed').textContent = clock(timerSeconds(timer));
+  if (timer) {
+    if (timerWindow?.closed) {
+      timerWindow = null;
+      popupFallback = true;
+      renderTimer();
+    }
+    let display = document.querySelector('[data-elapsed]');
+    if (!display && timerWindow) {
+      try {display = timerWindow.document.querySelector('[data-elapsed]');} catch {}
+    }
+    if (display) display.textContent = clock(timerSeconds(timer));
+  }
+  if (Date.now() >= dueScanAt) {
+    dueScanAt = Date.now() + 1000;
+    renderDueAlerts();
+  }
   if (dateKey() !== currentDay) {
     currentDay = dateKey();
     render();

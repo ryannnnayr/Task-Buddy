@@ -100,14 +100,25 @@ export function nextOccurrence(item) {
 }
 
 export const fresh = () => ({
-  groups: [], items: [], events: [],
-  prefs: {view: 'list', cleanup: false, interval: 'daily', desktop: false},
+  groups: [], items: [], events: [], templates: [],
+  prefs: {view: 'list', cleanup: false, interval: 'daily', desktop: false, openOnly: false, todayOnly: false, timerType: 'splash', push: false, subscriptions: []},
   timer: null
 });
-export const normalize = raw => ({...fresh(), ...raw, prefs: {...fresh().prefs, ...raw.prefs}});
+export function normalize(raw) {
+  return {...fresh(), ...raw, prefs:{...fresh().prefs, ...raw?.prefs}};
+}
+
+export function dueTimestamp(date, time) {
+  if (!date || !time) return null;
+  const due = new Date(date + 'T' + time);
+  return Number.isFinite(due.getTime()) ? due.toISOString() : null;
+}
+
+export const frozenTimerMs = (timer, now = Date.now()) =>
+  Math.max(0, timer.elapsedMs + (timer.startedAt === null ? 0 : now - timer.startedAt));
 export const id = () => crypto.randomUUID();
 export const childrenOf = (state, parentId, groupId) => state.items.filter(item => item.parentId === parentId && item.groupId === groupId);
-export const timerSeconds = (timer, now = Date.now()) => Math.max(0, Math.floor((timer.elapsedMs + (timer.startedAt === null ? 0 : now - timer.startedAt)) / 1000));
+export const timerSeconds = (timer, now = Date.now()) => Math.floor(frozenTimerMs(timer, now) / 1000);
 
 export function subtree(state, rootId) {
   const ids = new Set([rootId]);
@@ -124,15 +135,16 @@ export function completeItem(state, itemId, seconds, now = new Date()) {
   item.completedAt = now.toISOString();
   item.completedDate = dateKey(now);
   item.actual = seconds;
+  delete item.pausedMs;
   state.events.push({
     id: id(), itemId, groupId: item.groupId, group: state.groups.find(g => g.id === item.groupId)?.name || '',
-    name: item.name, project: item.project, estimate: item.estimate, completedAt: item.completedAt,
+    name: item.name, project: item.project, estimate: item.estimate, notes: item.notes || '', completedAt: item.completedAt,
     date: item.completedDate, actual: seconds
   });
   if (item.repeat === 'none' || item.repeat === 'inherit' || item.nextId) return;
   const upcoming = nextOccurrence(item);
   const clone = (source, parentId, plan) => {
-    const child = {...source, ...plan, id: id(), parentId, completedAt: null, completedDate: null, actual: null, hidden: false, keep: false, nextId: null};
+    const child = {...source, ...plan, id: id(), parentId, completedAt: null, completedDate: null, actual: null, hidden: false, keep: false, nextId: null, pausedMs: null, dueAt: dueTimestamp(plan.scheduled, source.dueTime)};
     const descendants = childrenOf(state, source.id, source.groupId);
     state.items.push(child);
     for (const descendant of descendants.filter(entry => entry.repeat === 'inherit')) {
